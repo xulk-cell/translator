@@ -96,6 +96,7 @@ class VoiceActivityDetector:
         # 裁剪已提取的音频
         if completed_end > 0:
             self._buffer = self._buffer[completed_end:]
+            self._speech_buffer = self._speech_buffer[completed_end:]
 
         # 更新状态：检查剩余缓冲中是否有活跃语音
         self._update_state()
