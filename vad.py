@@ -46,6 +46,7 @@ class VoiceActivityDetector:
     def add_samples(self, samples: np.ndarray) -> None:
         """追加音频采样（float32, 16kHz 单声道）"""
         self._buffer.extend(samples.tolist())
+        self._speech_buffer.extend(samples.tolist())
 
     def get_segments(self) -> list[np.ndarray]:
         """运行 VAD 并返回已完成的语音段列表
