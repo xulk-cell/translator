@@ -23,6 +23,11 @@ class Recognizer:
 
     def transcribe(self, audio: np.ndarray) -> str:
         """将 float32 音频数组转写为日语文本"""
+        if audio.dtype != np.float32:
+            raise TypeError(f"音频数据类型应为 float32，当前为 {audio.dtype}")
+        if audio.ndim != 1:
+            raise ValueError(f"音频数据应为一维数组，当前为 {audio.ndim} 维")
+
         segments, _ = self._model.transcribe(
             audio,
             language=self.language,
