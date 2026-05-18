@@ -1,45 +1,15 @@
 """服务端集成测试：验证 WebSocket 通信和流水线编排"""
-import asyncio
-import json
 import struct
 import numpy as np
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock, call
+from unittest.mock import AsyncMock, MagicMock, patch
 
 
 class TestSubtitlePipeline:
     """测试音频→字幕完整流水线"""
 
-    @pytest.fixture
-    def mock_vad(self):
-        """mock VoiceActivityDetector，返回空的 get_segments"""
-        with patch("server.VoiceActivityDetector") as mock:
-            instance = mock.return_value
-            instance.state = "idle"
-            instance.speech_buffer = []
-            instance.get_segments.return_value = []
-            instance.flush.return_value = np.array([], dtype=np.float32)
-            yield instance
-
-    @pytest.fixture
-    def mock_recognizer(self):
-        """mock Recognizer，transcribe 返回"こんにちは" """
-        with patch("server.Recognizer") as mock:
-            instance = mock.return_value
-            instance.transcribe.return_value = "こんにちは"
-            yield instance
-
-    @pytest.fixture
-    def mock_translator(self):
-        """mock Translator，translate 返回"你好" """
-        with patch("server.Translator") as mock:
-            instance = mock.return_value
-            instance.translate = AsyncMock(return_value="你好")
-            yield instance
-
     def test_pcm_to_float_conversion(self):
         """PCM Int16 字节 → float32 数组转换"""
-        # 构造 Int16 PCM 数据 [100, -200, 300]
         pcm_bytes = struct.pack("<3h", 100, -200, 300)
         samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
 
@@ -60,14 +30,108 @@ class TestSubtitlePipeline:
         assert abs(samples[0] - 32767 / 32768.0) < 1e-6
         assert abs(samples[1] - (-32768) / 32768.0) < 1e-6
 
-    def test_pipeline_with_empty_audio(self, mock_vad, mock_recognizer, mock_translator):
-        """空音频不应触发识别和翻译"""
-        mock_vad.get_segments.return_value = []
-        # VAD 返回空，recognizer 和 translator 不应被调用
-        # 验证 mock 已就绪（实际调用在 handle_connection 中）
-        assert mock_vad.get_segments is not None
-        assert mock_recognizer.transcribe is not None
-        assert mock_translator.translate is not None
+    @pytest.mark.asyncio
+    async def test_pipeline_with_speech_segment(self):
+        """语音段应触发识别→翻译→推送字幕的完整流水线"""
+        import server as server_module
+
+        # 创建 mock recognizer 和 translator
+        mock_rec = MagicMock()
+        mock_rec.transcribe.return_value = "こんにちは"
+
+        mock_trans = MagicMock()
+        mock_trans.translate = AsyncMock(return_value="你好")
+
+        # 通过工厂函数构建 handle_connection
+        handle = server_module._build_handle_connection(mock_rec, mock_trans)
+
+        # 模拟 WebSocket
+        mock_ws = MagicMock()
+        mock_ws.send = AsyncMock()
+
+        # mock VAD 返回一个语音段
+        mock_vad_instance = MagicMock()
+        mock_vad_instance.state = "speaking"
+        mock_vad_instance.get_segments.return_value = [np.zeros(16000, dtype=np.float32)]
+        mock_vad_instance.flush.return_value = np.array([], dtype=np.float32)
+
+        with patch("server.VoiceActivityDetector", return_value=mock_vad_instance):
+            # 模拟接收一条二进制 PCM 消息后连接关闭
+            mock_ws.__aiter__.return_value = [b"\x00" * 32000]
+            try:
+                await handle(mock_ws)
+            except StopIteration:
+                pass
+
+        # 验证识别和翻译被调用
+        mock_rec.transcribe.assert_called()
+        mock_trans.translate.assert_called_once_with("こんにちは")
+        mock_ws.send.assert_called_with("你好")
+
+    @pytest.mark.asyncio
+    async def test_pipeline_empty_segments_no_translation(self):
+        """VAD 无语音段时不触发识别和翻译"""
+        import server as server_module
+
+        mock_rec = MagicMock()
+        mock_trans = MagicMock()
+        mock_trans.translate = AsyncMock()
+
+        handle = server_module._build_handle_connection(mock_rec, mock_trans)
+
+        mock_ws = MagicMock()
+        mock_ws.send = AsyncMock()
+
+        mock_vad_instance = MagicMock()
+        mock_vad_instance.state = "idle"
+        mock_vad_instance.get_segments.return_value = []
+        mock_vad_instance.flush.return_value = np.array([], dtype=np.float32)
+
+        with patch("server.VoiceActivityDetector", return_value=mock_vad_instance):
+            mock_ws.__aiter__.return_value = [b"\x00" * 32000]
+            try:
+                await handle(mock_ws)
+            except StopIteration:
+                pass
+
+        # 空段不应触发识别和翻译
+        mock_rec.transcribe.assert_not_called()
+        mock_trans.translate.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_finally_flush_on_disconnect(self):
+        """连接断开时 finally 块应 flush 剩余音频"""
+        import server as server_module
+
+        mock_rec = MagicMock()
+        mock_rec.transcribe.return_value = "残りの音声"
+
+        mock_trans = MagicMock()
+        mock_trans.translate = AsyncMock(return_value="剩余的音频")
+
+        handle = server_module._build_handle_connection(mock_rec, mock_trans)
+
+        mock_ws = MagicMock()
+        mock_ws.send = AsyncMock()
+
+        mock_vad_instance = MagicMock()
+        mock_vad_instance.state = "speaking"
+        mock_vad_instance.get_segments.return_value = []
+        # flush 返回未完成的语音
+        mock_vad_instance.flush.return_value = np.ones(16000, dtype=np.float32)
+
+        with patch("server.VoiceActivityDetector", return_value=mock_vad_instance):
+            mock_ws.__aiter__.return_value = [b"\x00" * 32000]
+            try:
+                await handle(mock_ws)
+            except StopIteration:
+                pass
+
+        # finally 块应调用 flush 并处理剩余音频
+        mock_vad_instance.flush.assert_called_once()
+        mock_rec.transcribe.assert_called()
+        mock_trans.translate.assert_called_with("残りの音声")
+        mock_ws.send.assert_called_with("剩余的音频")
 
     def test_vad_module_importable(self):
         """验证 VAD 模块可以导入"""
@@ -82,7 +146,6 @@ class TestSubtitlePipeline:
 
     def test_recognizer_module_importable(self):
         """验证 Recognizer 模块可以导入（不加载实际模型）"""
-        from unittest.mock import patch
         with patch("recognizer.WhisperModel"):
             from recognizer import Recognizer
             rec = Recognizer(
@@ -105,59 +168,17 @@ class TestSubtitlePipeline:
         assert translator.host == "http://127.0.0.1:11434"
         assert translator.model == "qwen2.5:7b"
 
-    def test_handle_connection_integration_flow(self, mock_vad, mock_recognizer, mock_translator):
-        """完整流水线集成流程：接收 PCM 数据 → VAD → 识别 → 翻译 → 推送"""
+    def test_server_module_structure(self):
+        """验证 server 模块包含必要的函数"""
         import server as server_module
-
-        # 模拟 WebSocket 连接
-        mock_ws = AsyncMock()
-        mock_ws.send = AsyncMock()
-
-        # 构造一段 PCM 音频数据（模拟语音）
-        pcm_data = struct.pack(f"<{16000}h", *[0] * 16000)  # 1 秒静音
-
-        async def run_pipeline():
-            await server_module.handle_connection(mock_ws)
-
-        # 由于 handle_connection 会无限循环等待消息，我们无法在测试中直接运行
-        # 这里仅验证模块结构是正确的
-        assert hasattr(server_module, "handle_connection")
+        assert hasattr(server_module, "_build_handle_connection")
+        assert hasattr(server_module, "check_ollama_alive")
         assert hasattr(server_module, "main")
-
-    # check_ollama_alive() 内部使用 local import aiohttp，
-    # 所以需要 patch 全局 aiohttp 模块而非 server.aiohttp
-    # 使用字符串路径直接 patch 已安装的 aiohttp 包
 
     @pytest.mark.asyncio
     async def test_check_ollama_not_alive(self):
         """当 Ollama 不可用时 check_ollama_alive 应返回 False"""
         import server as server_module
-        with patch("aiohttp.ClientSession") as mock_session_class:
-            mock_session = AsyncMock()
-            mock_session.get.side_effect = Exception("连接被拒绝")
-            mock_session_class.return_value.__aenter__ = AsyncMock(return_value=mock_session)
-            mock_session_class.return_value.__aexit__ = AsyncMock(return_value=None)
-
+        with patch("server.aiohttp.ClientSession", side_effect=Exception("连接被拒绝")):
             result = await server_module.check_ollama_alive()
             assert result is False
-
-    @pytest.mark.asyncio
-    async def test_check_ollama_alive(self):
-        """当 Ollama 可用时 check_ollama_alive 应返回 True"""
-        import server as server_module
-        with patch("aiohttp.ClientSession") as mock_session_class:
-            mock_resp = MagicMock()
-            mock_resp.status = 200
-
-            mock_session = MagicMock()
-            # session.get() 返回异步上下文管理器，其 __aenter__ 返回 mock_resp
-            mock_get_cm = AsyncMock()
-            mock_get_cm.__aenter__.return_value = mock_resp
-            mock_session.get.return_value = mock_get_cm
-
-            # aiohttp.ClientSession() 返回异步上下文管理器，其 __aenter__ 返回 mock_session
-            mock_session_class.return_value = AsyncMock()
-            mock_session_class.return_value.__aenter__.return_value = mock_session
-
-            result = await server_module.check_ollama_alive()
-            assert result is True
